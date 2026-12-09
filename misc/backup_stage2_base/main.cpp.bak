@@ -1,0 +1,180 @@
+// ============================================================================
+//  main.cpp  -  BeatWeaver 命令行入口（阶段一）
+//  流程：解析参数 -> 加载音频 -> 节拍检测 -> 节拍转坐标 -> 打印实测结果
+//  注意：BW_AUDIOCORE_IMPL 让 miniaudio 的实现体只在本编译单元展开一次
+// ============================================================================
+#define BW_AUDIOCORE_IMPL
+
+#include "AudioCore.h"
+#include "ChartBuilder.h"
+#include "ZipExporter.h"
+
+#include "CLI11.hpp"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <string>
+
+namespace {
+
+std::string exeDirectory() {
+    char buffer[MAX_PATH] = {0};
+    const DWORD len = GetModuleFileNameA(nullptr, buffer, MAX_PATH);
+    if (len == 0) return std::string();
+    std::string path(buffer, len);
+    const std::size_t pos = path.find_last_of("\\/");
+    return (pos == std::string::npos) ? std::string() : path.substr(0, pos);
+}
+
+bool fileExists(const std::string& path) {
+    if (path.empty()) return false;
+    const DWORD attr = GetFileAttributesA(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+std::string fileName(const std::string& path) {
+    const std::size_t pos = path.find_last_of("\\/");
+    return (pos == std::string::npos) ? path : path.substr(pos + 1);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    SetConsoleOutputCP(CP_UTF8);  // 保证中文输出在 Windows 控制台正常显示
+
+    std::string inputPath = "misc/input.mp3";
+    bool verbose = false;
+
+    CLI::App app{"BeatWeaver - 冰与火之舞谱面生成器（命令行版，阶段一）"};
+    app.add_option("-i,--input", inputPath, "输入音频文件路径（默认 misc/input.mp3）");
+    app.add_flag("-v,--verbose", verbose, "打印诊断信息（采样率、拍长、时长对比等）");
+    CLI11_PARSE(app, argc, argv);
+
+    // 默认素材路径优先按当前工作目录解析，失败则回退到 exe 所在目录
+    std::string path = inputPath;
+    if (!fileExists(path)) {
+        const std::string fallback = exeDirectory() + "\\" + inputPath;
+        if (fileExists(fallback)) path = fallback;
+    }
+
+    bw::AudioData audio;
+    std::string error;
+    if (!bw::loadAudio(path, audio, error)) {
+        std::printf("[AudioCore] 加载失败: %s (%s)\n", path.c_str(), error.c_str());
+        return 1;
+    }
+    std::printf("[AudioCore] 成功加载: %s, 采样率: %dHz\n",
+                fileName(path).c_str(), audio.sampleRate);
+
+    bw::DetectParams params;
+    const bw::BeatResult beat = bw::detectBeats(audio, params);
+    if (beat.bpm <= 0.0) {
+        std::printf("[AudioCore] BPM 检测失败：音频过短或节拍不明显\n");
+        return 2;
+    }
+    std::printf("[AudioCore] 检测到 BPM: %.1f\n", beat.bpm);
+    std::printf("[AudioCore] 提取到 %llu 个节拍点！\n",
+                static_cast<unsigned long long>(beat.timestamps.size()));
+
+    if (verbose) {
+        const double gridSpan =
+            static_cast<double>(beat.timestamps.size()) * beat.periodSec;
+        const double diff = gridSpan - audio.duration;
+        std::printf("\n--- 诊断信息 ---\n");
+        std::printf("样本数: %llu, 声道: 单声道, 时长: %.3f s\n",
+                    static_cast<unsigned long long>(audio.samples.size()), audio.duration);
+        std::printf("FFT 窗长: %d, 帧移: %d, 包络帧率: %.3f Hz, 帧数: %llu\n",
+                    params.frameSize, params.hopSize, beat.frameRate,
+                    static_cast<unsigned long long>(beat.envelopeFrames));
+        std::printf("BPM(精扫): %.3f, 拍长: %.6f s, 第一拍: %.3f s\n",
+                    beat.bpm, beat.periodSec, beat.firstBeatSec);
+        std::printf("onset 强峰数: %llu（吸附窗口 ±%.0f ms）\n",
+                    static_cast<unsigned long long>(beat.onsetTimes.size()),
+                    params.snapRatio * beat.periodSec * 1000.0);
+        std::printf("节拍点数 x 拍长 = %.3f s, 音频时长 = %.3f s, 偏差 = %+.3f s\n",
+                    gridSpan, audio.duration, diff);
+        if (!beat.timestamps.empty()) {
+            std::printf("首拍: %.3f s, 末拍: %.3f s\n",
+                        beat.timestamps.front(), beat.timestamps.back());
+        }
+    }
+
+    // ---- 阶段二：节拍 -> 游戏坐标 -----------------------------------------
+    bw::ChartConfig chartConfig;
+    chartConfig.songName   = fileName(path);
+    chartConfig.bpm        = beat.bpm;
+    chartConfig.offsetSec  = beat.firstBeatSec;
+    chartConfig.difficulty = bw::kDefaultDifficulty;
+
+    const bw::ChartBuilder chartBuilder(chartConfig);
+    const bw::ChartPath    chart =
+        chartBuilder.buildPath(beat.timestamps, audio.duration, beat.bpm);
+
+    std::printf("[ChartBuilder] 随机种子 %u, 难度 %d, 转向策略: 右转为主(70%%)\n",
+                chart.stats.seed, chart.stats.difficulty);
+
+    const std::size_t headCount = std::min<std::size_t>(10, chart.points.size());
+    for (std::size_t i = 0; i < headCount; ++i) {
+        std::printf("%s(%.1f, %.1f)", (i == 0 ? "" : " -> "),
+                    chart.points[i].x, chart.points[i].y);
+    }
+    if (chart.points.size() > headCount) std::printf(" -> ...");
+    std::printf("\n");
+
+    std::printf("[ChartBuilder] 共生成 %llu 个坐标点，防呆转向 %d 次，180°折返 %d 次\n",
+                static_cast<unsigned long long>(chart.points.size()),
+                chart.stats.forcedTurnCount, chart.stats.total180Count());
+
+    if (verbose) {
+        std::printf("\n--- 阶段二诊断 ---\n");
+        std::printf("每步转向概率: %.2f, 格长: %.1f, 连续同向上限: %d\n",
+                    chart.stats.turnProbability, bw::kCellSize, bw::kMaxStraightMoves);
+        std::printf("方向分布: 上 %d / 右 %d / 下 %d / 左 %d（合计 %llu 次移动）\n",
+                    chart.stats.dirCounts[0], chart.stats.dirCounts[1],
+                    chart.stats.dirCounts[2], chart.stats.dirCounts[3],
+                    static_cast<unsigned long long>(chart.stats.totalMoves));
+        std::printf("包围盒: x 范围 [%.1f, %.1f] 宽 %.1f, y 范围 [%.1f, %.1f] 高 %.1f\n",
+                    chart.stats.minX, chart.stats.maxX,
+                    chart.stats.maxX - chart.stats.minX,
+                    chart.stats.minY, chart.stats.maxY,
+                    chart.stats.maxY - chart.stats.minY);
+        std::printf("防呆A(连续%d次同向强制转弯): 命中 %d 次，其中退化为180°: %d 次\n",
+                    bw::kMaxStraightMoves, chart.stats.forcedTurnCount,
+                    chart.stats.forcedTurnBack180);
+        std::printf("防呆B(间隔 < %.2f s 强制折返): 命中 %d 次\n",
+                    bw::kBacktrackGapSec, chart.stats.backtrack180Count);
+        std::printf("180° 折返合计: %d 次 = 防呆A退化 %d + 防呆B强制 %d\n",
+                    chart.stats.total180Count(), chart.stats.forcedTurnBack180,
+                    chart.stats.backtrack180Count);
+        std::printf("节拍间隔: 最小 %.3f s, 最大 %.3f s, 越界丢弃: %llu\n",
+                    chart.stats.minGapSec, chart.stats.maxGapSec,
+                    static_cast<unsigned long long>(chart.stats.droppedBeats));
+        std::printf("撞点改道(自检): %d 次\n", chart.stats.avoidClashCount);
+        if (!chart.points.empty()) {
+            const bw::Point& last = chart.points.back();
+            std::printf("末点坐标: (%.1f, %.1f), 对应时间: %.3f s\n",
+                        last.x, last.y, chart.times.back());
+            bool allFinite = true;
+            for (const bw::Point& p : chart.points) {
+                if (!std::isfinite(p.x) || !std::isfinite(p.y)) { allFinite = false; break; }
+            }
+            std::printf("坐标有限性自检: %s\n", allFinite ? "全部为有限值（无 NaN/Inf）" : "发现非法值！");
+        }
+
+        // 防呆规则自检：合成一段密集卡点（0.08 s 间隔 x 24 拍），验证 180° 折返真实生效
+        std::vector<double> probeBeats;
+        for (int k = 0; k < 24; ++k) {
+            probeBeats.push_back(1.0 + 0.08 * static_cast<double>(k));
+        }
+        const bw::ChartPath probe = chartBuilder.buildPath(probeBeats, 0.0, beat.bpm);
+        std::printf("防呆B自检(0.08s 间隔 x 24 拍): 180°折返 %d 次, 防呆转向 %d 次\n",
+                    probe.stats.backtrack180Count, probe.stats.forcedTurnCount);
+    }
+    return 0;
+}

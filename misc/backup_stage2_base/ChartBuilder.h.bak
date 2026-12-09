@@ -1,0 +1,396 @@
+﻿// ============================================================================
+//  ChartBuilder.h  -  谱面坐标构建（阶段二）
+//  ---------------------------------------------------------------------------
+//  职责：把阶段一得到的节拍时间戳序列，按"每拍走一格 + 伪随机转向"的规则
+//        换算成平面网格坐标序列，为阶段三的 .adofai 序列化提供几何基础。
+//
+//  坐标系：屏幕坐标系（y 轴向下）
+//      上 = (0, -1)   右 = (1, 0)   下 = (0, 1)   左 = (-1, 0)
+//
+//  走位规则：起点 (0.0, 0.0)，初始朝向「上」，每个节拍沿当前朝向移动一格
+//            （格长 1.0），坐标累加。
+//
+//  转向策略：默认右转 90°；由固定随机种子 20261201 驱动的 mt19937 决定转向
+//            节奏（右转 70% / 左转 30%），难度越高转向越频繁。
+//
+//  极客防呆：
+//      A. 连续 3 次同向移动 -> 强制转弯（右转 90°；若右转位置已被走过则 180°）
+//      B. 相邻时间戳间隔 < 0.15 秒 -> 强制 180° 大折返
+//      两条规则均真实生效并逐次统计触发次数。
+//
+//  自检：坐标均为整数格点累加，天然不会出现 NaN / Inf。
+// ============================================================================
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <initializer_list>
+#include <random>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace bw {
+
+// ---------------------------------------------------------------------------
+//  可调常量（阶段四若需要，可改为 CLI 参数）
+// ---------------------------------------------------------------------------
+constexpr unsigned int kDefaultRandomSeed = 20261201u;  // 固定随机种子，保证可复现
+constexpr int          kDefaultDifficulty = 3;          // 默认难度档（1~5）
+constexpr double       kCellSize          = 1.0;        // 每拍移动的格长
+constexpr int          kMaxStraightMoves  = 3;          // 防呆 A：连续同向上限
+constexpr double       kBacktrackGapSec   = 0.15;       // 防呆 B：密度阈值（秒）
+constexpr double       kRightTurnBias     = 0.7;        // 转向时选择右转的比例
+constexpr int          kLookAhead         = 5;          // 选择方向时向前探视的格数
+
+// ---------------------------------------------------------------------------
+//  四向枚举（屏幕坐标系，y 轴向下）
+// ---------------------------------------------------------------------------
+enum class Dir : int { Up = 0, Right = 1, Down = 2, Left = 3 };
+
+inline void dirVector(Dir d, double& dx, double& dy) {
+    switch (d) {
+        case Dir::Up:    dx =  0.0; dy = -1.0; break;
+        case Dir::Right: dx =  1.0; dy =  0.0; break;
+        case Dir::Down:  dx =  0.0; dy =  1.0; break;
+        case Dir::Left:  dx = -1.0; dy =  0.0; break;
+    }
+}
+
+inline Dir turnRight(Dir d) { return static_cast<Dir>((static_cast<int>(d) + 1) % 4); }
+inline Dir turnLeft(Dir d)  { return static_cast<Dir>((static_cast<int>(d) + 3) % 4); }
+inline Dir turnBack(Dir d)  { return static_cast<Dir>((static_cast<int>(d) + 2) % 4); }
+
+// 方向的中文名（上 / 右 / 下 / 左），用于终端报告
+inline const char* dirName(Dir d) {
+    switch (d) {
+        case Dir::Up:    return "上";
+        case Dir::Right: return "右";
+        case Dir::Down:  return "下";
+        case Dir::Left:  return "左";
+    }
+    return "?";
+}
+
+// ---------------------------------------------------------------------------
+//  坐标点
+// ---------------------------------------------------------------------------
+struct Point {
+    double x = 0.0;
+    double y = 0.0;
+};
+
+// ---------------------------------------------------------------------------
+//  adofai 的单个 tile（阶段三序列化用，本阶段仅由坐标反推填充）
+// ---------------------------------------------------------------------------
+struct ChartTile {
+    int         tileIndex = 0;      // tile 在路径中的序号
+    double      beatTime  = 0.0;    // 该 tile 命中的时间点（秒）
+    double      angleDeg  = 0.0;    // 相对上一 tile 的旋转角度（度，顺时针为正）
+    std::string direction = "R";    // 旋转方向 "R" / "L"
+    Point       pos;                // 该 tile 的平面坐标
+};
+
+// 谱面整体配置（阶段四由 CLI 覆盖）
+struct ChartConfig {
+    std::string songName   = "";
+    std::string artist     = "";
+    double      bpm        = 0.0;
+    double      offsetSec  = 0.0;   // 即第一拍时间
+    int         trackColor = 0;
+    int         difficulty = kDefaultDifficulty;  // 1~5，默认 3
+};
+
+// ---------------------------------------------------------------------------
+//  走位统计（供终端报告与验收核对）
+// ---------------------------------------------------------------------------
+struct ChartPathStats {
+    std::size_t totalMoves     = 0;   // 实际移动次数（= 节拍点数）
+    int         dirCounts[4]   = {0, 0, 0, 0};  // 上 / 右 / 下 / 左 各走多少次
+    int         forcedTurnCount   = 0;  // 防呆 A 触发次数（连续 3 次同向被强制转弯）
+    int         forcedTurnBack180 = 0;  // 防呆 A 中退化为 180° 的次数
+    int         backtrack180Count = 0;  // 防呆 B 触发次数（时间间隔 < 0.15s 强制折返）
+    int         avoidClashCount   = 0;  // 撞到已走过格点后改道的次数（自检用）
+    std::size_t droppedBeats      = 0;  // 超出音频时长被丢弃的节拍数
+    double      minX = 0.0, maxX = 0.0; // 路径包围盒
+    double      minY = 0.0, maxY = 0.0;
+    double      minGapSec = 0.0;        // 最小 / 最大节拍间隔
+    double      maxGapSec = 0.0;
+    unsigned int seed = kDefaultRandomSeed;
+    int          difficulty = kDefaultDifficulty;
+    double       turnProbability = 0.0;  // 实际使用的每步转向概率
+    double       bpm = 0.0;
+
+    int total180Count() const { return backtrack180Count + forcedTurnBack180; }
+};
+
+// 走位结果：坐标序列 + 一一对应的时间戳 + 统计
+struct ChartPath {
+    std::vector<Point>  points;
+    std::vector<double> times;   // 与 points 一一对应，单位秒
+    ChartPathStats      stats;
+};
+
+// ---------------------------------------------------------------------------
+//  谱面构建器
+// ---------------------------------------------------------------------------
+class ChartBuilder {
+public:
+    explicit ChartBuilder(const ChartConfig& config) : config_(config) {}
+    ~ChartBuilder() = default;
+
+    // 阶段二核心：节拍时间戳 -> 游戏坐标
+    //   timestamps  : 阶段一得到的节拍时间戳（秒，递增）
+    //   durationSec : 音频时长（秒），大于 0 时用于剔除越界节拍
+    //   bpm         : 音轨 BPM，仅用于回溯起点时间与报告
+    //   difficulty  : 1~5；<= 0 时使用 config_.difficulty（再缺省则用 kDefaultDifficulty）
+    ChartPath buildPath(const std::vector<double>& timestamps,
+                        double durationSec,
+                        double bpm,
+                        int    difficulty = 0) const;
+
+    // 由坐标序列反推 tile 序列（阶段三序列化入口）
+    std::vector<ChartTile> build(const std::vector<double>& beatTimestamps) const;
+
+    // 路径累计旋转角度绝对值之和，用于校验谱面是否过于缠绕
+    double totalAngleDegrees(const std::vector<ChartTile>& tiles) const;
+
+    const ChartConfig& config() const { return config_; }
+
+private:
+    ChartConfig config_;
+};
+
+// ===========================================================================
+//  实现
+// ===========================================================================
+inline ChartPath ChartBuilder::buildPath(const std::vector<double>& timestamps,
+                                         double durationSec,
+                                         double bpm,
+                                         int    difficulty) const {
+    ChartPath out;
+
+    // ---- 难度档归一化，并换算成每步转向概率 --------------------------------
+    int diff = (difficulty > 0) ? difficulty
+                                : (config_.difficulty > 0 ? config_.difficulty : kDefaultDifficulty);
+    diff = std::max(1, std::min(5, diff));
+    // 难度 1 -> 0.50，难度 5 -> 0.74：难度越高转向越频繁（直线段越短、路径越密）
+    const double pTurn = 0.50 + 0.06 * static_cast<double>(diff - 1);
+
+    out.stats.seed            = kDefaultRandomSeed;
+    out.stats.difficulty      = diff;
+    out.stats.turnProbability = pTurn;
+    out.stats.bpm             = bpm;
+
+    // ---- 剔除越界节拍（容差 50ms）----------------------------------------
+    std::vector<double> beats;
+    beats.reserve(timestamps.size());
+    for (double ts : timestamps) {
+        if (durationSec > 0.0 && ts > durationSec + 0.05) {
+            ++out.stats.droppedBeats;
+            continue;
+        }
+        beats.push_back(ts);
+    }
+
+    // ---- 起点与初始朝向 ---------------------------------------------------
+    const double periodSec = (bpm > 0.0) ? (60.0 / bpm) : 0.0;
+    const double startTime = beats.empty() ? config_.offsetSec
+                                           : (beats.front() - periodSec);
+    out.points.push_back(Point{0.0, 0.0});
+    out.times.push_back(startTime);
+
+    long long cx = 0;
+    long long cy = 0;
+    Dir       dir        = Dir::Up;   // 初始朝向「上」
+    int       straightRun = 0;
+
+    std::mt19937                          rng(kDefaultRandomSeed);
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    std::set<std::pair<long long, long long>> visited;
+    visited.insert({cx, cy});
+
+    // 方向"自由度"：沿该方向前 kLookAhead 格内连续未被走过的格数。
+    // 同分时偏好远离起点（离心量更大）的方向，使路径向外铺开而非贴着旧路径盘绕。
+    auto freedom = [&](Dir d) {
+        double dx = 0.0;
+        double dy = 0.0;
+        dirVector(d, dx, dy);
+        const long long sx = static_cast<long long>(dx);
+        const long long sy = static_cast<long long>(dy);
+        int freeCount = 0;
+        for (int step = 1; step <= kLookAhead; ++step) {
+            const std::pair<long long, long long> pos{cx + sx * step, cy + sy * step};
+            if (visited.find(pos) != visited.end()) break;
+            ++freeCount;
+        }
+        // 越靠外越优先（起点在最内侧），配合前视自由度使路径盘旋向外扩张
+        const double tx = static_cast<double>(cx + sx);
+        const double ty = static_cast<double>(cy + sy);
+        const double radialScore = std::sqrt(tx * tx + ty * ty) * 0.01;
+        return static_cast<double>(freeCount) * 1000.0 + radialScore;
+    };
+    // 在候选方向中取自由度最高者（分数相同时按传入顺序优先）
+    auto pickBest = [&](std::initializer_list<Dir> cands) {
+        Dir    best      = *cands.begin();
+        double bestScore = -1.0e18;
+        for (Dir d : cands) {
+            const double s = freedom(d);
+            if (s > bestScore) {
+                bestScore = s;
+                best      = d;
+            }
+        }
+        return best;
+    };
+
+    // ---- 逐拍走位（起点 (0,0) 之后每个节拍各走一格，含第一拍）-------------
+    double prevBeat = startTime;
+    for (std::size_t i = 0; i < beats.size(); ++i) {
+        const double dt = beats[i] - prevBeat;
+        prevBeat = beats[i];
+        if (out.stats.totalMoves == 0) {
+            out.stats.minGapSec = dt;
+            out.stats.maxGapSec = dt;
+        } else {
+            out.stats.minGapSec = std::min(out.stats.minGapSec, dt);
+            out.stats.maxGapSec = std::max(out.stats.maxGapSec, dt);
+        }
+
+        Dir chosen = dir;
+
+        if (dt < kBacktrackGapSec) {
+            // ---- 防呆 B：卡点过密，强制 180° 大折返 ------------------------
+            //  折返必然回到上一格（已走过），因此这里不做占用判断，
+            //  规则优先于"不重叠"，保证密集卡点处不再向前延伸。
+            chosen = turnBack(dir);
+            ++out.stats.backtrack180Count;
+        } else if (straightRun >= kMaxStraightMoves) {
+            // ---- 防呆 A：连续 3 次同向，强制转弯 --------------------------
+            ++out.stats.forcedTurnCount;
+            const Dir right = turnRight(dir);
+            if (freedom(right) > 0.0) {
+                chosen = right;
+            } else {
+                const Dir back = turnBack(dir);
+                if (freedom(back) > 0.0) {
+                    chosen = back;   // 右转受限 -> 退化为 180°
+                    ++out.stats.forcedTurnBack180;
+                } else {
+                    chosen = pickBest({turnLeft(dir), dir, right, back});
+                    ++out.stats.avoidClashCount;
+                }
+            }
+        } else if (i == 0) {
+            // 首拍沿初始朝向直行，确立基准朝向（便于人工核对前几个坐标）
+            chosen = dir;
+        } else if (uniform(rng) < pTurn) {
+            // ---- 伪随机转向节奏：右转为主、左转为辅 ------------------------
+            const bool wantRight = (uniform(rng) < kRightTurnBias);
+            const Dir  prefer    = wantRight ? turnRight(dir) : turnLeft(dir);
+            const Dir  other     = wantRight ? turnLeft(dir) : turnRight(dir);
+            if (freedom(prefer) > 0.0) {
+                chosen = prefer;
+            } else if (freedom(other) > 0.0) {
+                chosen = other;
+                ++out.stats.avoidClashCount;
+            } else {
+                chosen = pickBest({dir, turnBack(dir), prefer, other});
+                ++out.stats.avoidClashCount;
+            }
+        } else {
+            // ---- 本拍保持直行 ----------------------------------------------
+            if (freedom(dir) > 0.0) {
+                chosen = dir;
+            } else {
+                chosen = pickBest({turnRight(dir), turnLeft(dir), turnBack(dir), dir});
+                ++out.stats.avoidClashCount;
+            }
+        }
+
+        // ---- 执行移动 ------------------------------------------------------
+        double dx = 0.0;
+        double dy = 0.0;
+        dirVector(chosen, dx, dy);
+        cx += static_cast<long long>(dx);
+        cy += static_cast<long long>(dy);
+        visited.insert({cx, cy});
+
+        if (chosen == dir) {
+            ++straightRun;
+        } else {
+            straightRun = 1;
+            dir         = chosen;
+        }
+        ++out.stats.dirCounts[static_cast<int>(chosen)];
+        ++out.stats.totalMoves;
+
+        out.points.push_back(Point{static_cast<double>(cx) * kCellSize,
+                                   static_cast<double>(cy) * kCellSize});
+        out.times.push_back(beats[i]);
+    }
+
+    // ---- 包围盒 -----------------------------------------------------------
+    if (!out.points.empty()) {
+        out.stats.minX = out.stats.maxX = out.points.front().x;
+        out.stats.minY = out.stats.maxY = out.points.front().y;
+        for (const Point& p : out.points) {
+            out.stats.minX = std::min(out.stats.minX, p.x);
+            out.stats.maxX = std::max(out.stats.maxX, p.x);
+            out.stats.minY = std::min(out.stats.minY, p.y);
+            out.stats.maxY = std::max(out.stats.maxY, p.y);
+        }
+    }
+    return out;
+}
+
+inline std::vector<ChartTile> ChartBuilder::build(const std::vector<double>& beatTimestamps) const {
+    const ChartPath path = buildPath(beatTimestamps, 0.0, config_.bpm, config_.difficulty);
+
+    // 由相邻坐标差分反推每段朝向
+    auto dirOf = [](const Point& a, const Point& b) -> int {
+        if (b.y < a.y - 0.5) return static_cast<int>(Dir::Up);
+        if (b.x > a.x + 0.5) return static_cast<int>(Dir::Right);
+        if (b.y > a.y + 0.5) return static_cast<int>(Dir::Down);
+        if (b.x < a.x - 0.5) return static_cast<int>(Dir::Left);
+        return -1;
+    };
+
+    std::vector<ChartTile> tiles;
+    tiles.reserve(path.points.size());
+    int prevDir = -1;
+    for (std::size_t i = 0; i < path.points.size(); ++i) {
+        ChartTile tile;
+        tile.tileIndex = static_cast<int>(i);
+        tile.beatTime  = (i < path.times.size()) ? path.times[i] : 0.0;
+        tile.pos       = path.points[i];
+        if (i == 0 || prevDir < 0) {
+            tile.angleDeg  = 0.0;
+            tile.direction = "R";
+        } else {
+            const int cur  = dirOf(path.points[i - 1], path.points[i]);
+            const int diff = (cur < 0) ? 0 : ((cur - prevDir + 4) % 4);
+            switch (diff) {
+                case 1:  tile.angleDeg =   90.0; tile.direction = "R"; break;
+                case 3:  tile.angleDeg =  -90.0; tile.direction = "L"; break;
+                case 2:  tile.angleDeg =  180.0; tile.direction = "R"; break;
+                default: tile.angleDeg =    0.0; tile.direction = "R"; break;
+            }
+        }
+        if (i > 0) prevDir = dirOf(path.points[i - 1], path.points[i]);
+        tiles.push_back(tile);
+    }
+    return tiles;
+}
+
+inline double ChartBuilder::totalAngleDegrees(const std::vector<ChartTile>& tiles) const {
+    double sum = 0.0;
+    for (const ChartTile& t : tiles) {
+        sum += (t.angleDeg < 0.0) ? -t.angleDeg : t.angleDeg;
+    }
+    return sum;
+}
+
+}  // namespace bw

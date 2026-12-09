@@ -1,0 +1,45 @@
+// ============================================================================
+//  ZipExporter.h  -  打包导出（阶段三占位）
+//  ---------------------------------------------------------------------------
+//  本阶段只建立接口骨架，不实现任何逻辑。
+//  阶段三实现内容预告：
+//    - 用 third_party/miniz（miniz.h + miniz.c）把 .adofai 与音频打包成一个 zip
+//    - 支持指定压缩级别、归档内相对路径
+//    - 导出失败时返回可读错误信息，不抛异常
+// ============================================================================
+#pragma once
+
+#include <string>
+#include <vector>
+
+namespace bw {
+
+// 待写入归档的一个条目
+struct ZipEntry {
+    std::string archivePath;  // 归档内路径，如 "level.adofai"
+    std::string sourcePath;   // 本地磁盘文件绝对路径
+    std::string data;         // 可选：内存数据（sourcePath 为空时使用）
+};
+
+class ZipExporter {
+public:
+    explicit ZipExporter(std::string outputPath) : outputPath_(std::move(outputPath)) {}
+    ~ZipExporter() = default;
+
+    // TODO(阶段三): 加入一个磁盘文件
+    bool addFile(const std::string& archivePath, const std::string& sourcePath);
+
+    // TODO(阶段三): 加入一段内存数据
+    bool addData(const std::string& archivePath, const std::string& data);
+
+    // TODO(阶段三): 真正写盘（miniz 归档封口），失败时 error 返回原因
+    bool write(std::string& error);
+
+    const std::string& outputPath() const { return outputPath_; }
+
+private:
+    std::string           outputPath_;
+    std::vector<ZipEntry> entries_;
+};
+
+}  // namespace bw

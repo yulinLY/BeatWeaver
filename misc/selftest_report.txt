@@ -1,0 +1,36 @@
+﻿
+--- 构建 ---
+  PASS  命令行构建成功
+  PASS  构建零警告
+
+--- 默认模式回归（红线：435 砖） ---
+  PASS  默认模式 435 砖
+  PASS  默认模式 180° 掉头为 0
+
+--- 三种走位 ---
+  PASS  走位 greedy 可用
+  PASS  走位 template 可用
+  PASS  走位 polygon 可用
+
+--- 节奏密度模式 ---
+  PASS  节奏模式产出节奏点
+
+--- 长按计时（曾出现 8085ms 偏差） ---
+  PASS  长按时间偏差 135.6 ms < 1000ms
+
+--- tidy 总拍数守恒 ---
+  PASS  tidy 总拍数保持不变
+  PASS  tidy 直行砖 188 -> 36（应下降）
+
+--- --tidy 开关 ---
+  PASS  CLI --tidy 生效
+
+--- 谱面格式合规（防损坏回归） ---
+  PASS  angleData 全为整数（共 860 个）
+  PASS  事件类型均在白名单内（Bloom/Flash/MoveCamera/ShakeScreen）
+
+--- 音频格式 ---
+  PASS  mp3 自动转 OGG
+  PASS  ogg 输入可解码（miniaudio 无 vorbis，需 ffmpeg 兜底）
+
+通过 16  失败 0

@@ -1,0 +1,6 @@
+﻿add misc\input.mp3
+build /d:P7
+export D:\BeatWeaver\output\_before.zip
+tidy
+export D:\BeatWeaver\output\_after.zip
+exit

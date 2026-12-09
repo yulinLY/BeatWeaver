@@ -1,0 +1,8 @@
+﻿cmake_minimum_required(VERSION 3.21)
+project(aieventscheck LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_AUTOMOC ON)
+find_package(Qt6 REQUIRED COMPONENTS Core)
+add_executable(aieventscheck ${CMAKE_CURRENT_SOURCE_DIR}/../aieventscheck.cpp)
+target_include_directories(aieventscheck PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../ui/src)
+target_link_libraries(aieventscheck PRIVATE Qt6::Core)

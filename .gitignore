@@ -1,0 +1,56 @@
+﻿# ---- 构建产物 ----
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.lib
+*.exp
+misc/obj/
+misc/ui_build/
+misc/probe/*/build/
+dist/
+
+# ---- Qt 运行时（由 windeployqt 生成，不入库）----
+*.dll
+platforms/
+styles/
+imageformats/
+tls/
+networkinformation/
+translations/
+
+# ---- 第三方二进制（太大，通过 release 分发）----
+vendor/
+
+# ---- 音频素材（版权原因不入库）----
+*.mp3
+*.ogg
+*.wav
+*.flac
+misc/input.mp3
+
+# ---- 输出 ----
+output/
+*.zip
+*.adofai
+
+# ---- IDE ----
+.vs/
+.vscode/
+*.user
+*.suo
+
+# ---- 临时 ----
+misc/_commit_msg.txt
+misc/selftest_report.txt
+
+# ---- 工具产生的临时文件 ----
+.dsh-acl-recovery/
+misc/_commit_msg.txt
+app.ico
+VERSION.txt
+
+# ---- 中间产物与基线样本 ----
+misc/baseline_stage3/
+misc/stage3_build/
+"_tp_tmp/
